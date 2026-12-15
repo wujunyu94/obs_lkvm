@@ -1,0 +1,111 @@
+name: Build, Audit & Release (Windows x64)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-and-package:
+    name: Build, Audit & Package (x64 SSE2)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache OBS 33.0.3 / Qt6 / nlohmann SDKs
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party
+          key: obs-lkvm-sdk-obs33.0.3-qt6-2026-10-23-json3.12.0-v1
+
+      - name: Provision public upstream SDKs (OBS 33.0.3 + Qt6 + nlohmann/json)
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          python -u -B scripts/setup_sdk.py --out-dir third_party --clean-downloads
+
+      - name: Build Release (x64 SSE2 baseline, /Brepro, /GUARD:CF, /CETCOMPAT)
+        shell: pwsh
+        run: |
+          ./scripts/build.ps1 -Config Release -ThirdPartyDir third_party -Clean
+
+      - name: Run Unit Tests, PE64/SSE2 Audit, E2E Interop & Deterministic Packaging
+        shell: pwsh
+        run: |
+          $pkgArgs = @("-u", "-B", "scripts/build_release_package.py", "--third-party-dir", "third_party", "--with-interop")
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $pkgArgs += @("--version", "${{ github.ref_name }}")
+          }
+          python @pkgArgs
+
+      - name: Verify Reproducible Packaging (Bit-for-Bit Identical ZIP Checksums)
+        shell: pwsh
+        run: |
+          $before = Get-Content -Raw dist/SHA256SUMS.txt
+          $pkgArgs = @("-u", "-B", "scripts/build_release_package.py", "--third-party-dir", "third_party", "--skip-tests")
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $pkgArgs += @("--version", "${{ github.ref_name }}")
+          }
+          python @pkgArgs
+          $after = Get-Content -Raw dist/SHA256SUMS.txt
+          if ($before -ne $after) {
+            Write-Error "Non-deterministic release archive detected!`nBefore:`n$before`nAfter:`n$after"
+            exit 1
+          }
+          Write-Host "Reproducible packaging verified (identical SHA256SUMS.txt)."
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-lkvm-release-x64
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            dist/RELEASE_NOTES.md
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: obs-lkvm-release-x64
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: dist/RELEASE_NOTES.md
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
